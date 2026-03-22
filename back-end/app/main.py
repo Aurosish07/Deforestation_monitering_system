@@ -1,14 +1,26 @@
 # main.py
 import uvicorn
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from pathlib import Path
-import uuid, time
-from ndvi_pipeline import compute_ndvi_stack, ndvi_diff_mask, postprocess_mask
+import uuid, time, logging, json
+from ndvi_pipeline import compute_ndvi_stack, compute_ndvi_from_separate_bands, ndvi_diff_mask, postprocess_mask
 from utils_geo import raster_mask_to_polygons, save_geojson
+from satellite_fetch import fetch_pair
 from PIL import Image
 import numpy as np
 import rasterio
+from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class AnalyzeRequestCoords(BaseModel):
+    bbox: list[float]
+    date_t0: str
+    date_t1: str
+    threshold: float = 0.2
 
 BASE = Path(__file__).parent
 STORAGE = BASE / 'storage'
@@ -20,101 +32,134 @@ for p in (INPUTS, PREVIEWS, INCIDENTS):
 
 app = FastAPI(title="NDVI-diff Deforestation Backend")
 
-# In-memory index of incidents (simple)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# In-memory index of tasks
 INCIDENT_INDEX = {}
 
-def save_preview_png(tif_path, out_png, red_idx=4, green_idx=3, blue_idx=2, scale=1.0):
-    """Save an RGB preview PNG for the tile using selected bands (simple stretch)."""
-    with rasterio.open(tif_path) as src:
-        r = src.read(red_idx).astype('float32')
-        g = src.read(green_idx).astype('float32')
-        b = src.read(blue_idx).astype('float32')
-        # simple percentile stretch
-        def stretch(x):
-            lo, hi = np.percentile(x, (2,98))
-            x = np.clip(x, lo, hi)
-            x = (x - lo) / (hi - lo + 1e-6)
-            return (255 * x).astype('uint8')
-        rr, gg, bb = stretch(r), stretch(g), stretch(b)
-        rgb = np.dstack([rr, gg, bb])
-        img = Image.fromarray(rgb)
-        img = img.resize((int(img.width*scale), int(img.height*scale)))
-        img.save(out_png, format='PNG')
 
-def run_ndvi_workflow(task_id, tif_t0, tif_t1, threshold=0.2, min_area_ha=0.01):
+def run_satellite_pipeline(task_id: str, bbox: list[float], date_t0: str, date_t1: str,
+                           threshold: float = 0.2, min_area_ha: float = 0.01):
     """
-    Synchronous worker that runs NDVI diff on two uploaded TIFFs and stores results.
-    Stores preview PNGs and GeoJSON incident file.
+    Background worker: fetches real Sentinel-2 data from Planetary Computer,
+    runs NDVI-diff pipeline, and saves GeoJSON results.
     """
     start = time.time()
+    task_dir = INPUTS / task_id
+    
     try:
-        ndvi0, prof0 = compute_ndvi_stack(tif_t0)
-        ndvi1, prof1 = compute_ndvi_stack(tif_t1)
+        # Step 1: Fetch satellite imagery from Planetary Computer
+        INCIDENT_INDEX[task_id]["status"] = "processing"
+        INCIDENT_INDEX[task_id]["stage"] = "Fetching satellite imagery..."
+        logger.info(f"[{task_id}] Fetching Sentinel-2 data from Planetary Computer...")
+        
+        sat_data = fetch_pair(bbox, date_t0, date_t1, str(task_dir), max_cloud=30)
+        
+        # Step 2: Compute NDVI for both dates using separate Red/NIR band files
+        INCIDENT_INDEX[task_id]["stage"] = "Computing NDVI..."
+        logger.info(f"[{task_id}] Computing NDVI for T0 and T1...")
+        
+        ndvi0, prof0 = compute_ndvi_from_separate_bands(sat_data["t0_red"], sat_data["t0_nir"])
+        ndvi1, prof1 = compute_ndvi_from_separate_bands(sat_data["t1_red"], sat_data["t1_nir"])
+        
+        # Step 3: Compute NDVI difference mask
+        INCIDENT_INDEX[task_id]["stage"] = "Computing vegetation loss mask..."
+        logger.info(f"[{task_id}] Computing NDVI difference mask (threshold={threshold})...")
+        
+        mask_raw, diff, used_threshold = ndvi_diff_mask(ndvi0, ndvi1, method='fixed', threshold=threshold)
+        mask_clean = postprocess_mask(mask_raw, min_area_pixels=64, open_radius=2)
+        
+        # Step 4: Polygonize the mask into GeoJSON
+        INCIDENT_INDEX[task_id]["stage"] = "Polygonizing results..."
+        logger.info(f"[{task_id}] Polygonizing deforestation mask...")
+        
+        gdf, n = raster_mask_to_polygons(mask_clean, prof0['transform'], prof0['crs'], min_area_ha=min_area_ha)
+        
+        # Step 5: Save GeoJSON
+        incident_geojson_path = INCIDENTS / f"{task_id}_incidents.geojson"
+        if n > 0:
+            props = {"task_id": task_id, "created_at": time.time(), "threshold": float(used_threshold)}
+            save_geojson(gdf, str(incident_geojson_path), props=props)
+        else:
+            empty = {"type": "FeatureCollection", "features": []}
+            with open(incident_geojson_path, 'w') as f:
+                json.dump(empty, f)
+        
+        # Step 6: Copy satellite preview PNGs to the previews directory
+        preview_t0 = PREVIEWS / f"{task_id}_t0.png"
+        preview_t1 = PREVIEWS / f"{task_id}_t1.png"
+        
+        import shutil
+        if sat_data["preview_t0"]:
+            shutil.copy2(sat_data["preview_t0"], str(preview_t0))
+        if sat_data["preview_t1"]:
+            shutil.copy2(sat_data["preview_t1"], str(preview_t1))
+        
+        elapsed = time.time() - start
+        logger.info(f"[{task_id}] Pipeline complete: {n} incidents detected in {elapsed:.1f}s")
+        
+        INCIDENT_INDEX[task_id].update({
+            "status": "done",
+            "n_incidents": n,
+            "geojson": str(incident_geojson_path),
+            "preview_t0": str(preview_t0) if preview_t0.exists() else None,
+            "preview_t1": str(preview_t1) if preview_t1.exists() else None,
+            "runtime_s": elapsed,
+            "stage": "Complete"
+        })
+        
     except Exception as e:
-        INCIDENT_INDEX[task_id] = {"status":"error", "error": str(e)}
-        return
+        elapsed = time.time() - start
+        logger.error(f"[{task_id}] Pipeline failed after {elapsed:.1f}s: {e}")
+        INCIDENT_INDEX[task_id].update({
+            "status": "error",
+            "error": str(e),
+            "runtime_s": elapsed,
+            "stage": "Failed"
+        })
 
-    # compute diff mask
-    mask_raw, diff, used_threshold = ndvi_diff_mask(ndvi0, ndvi1, method='fixed', threshold=threshold)
-    # postprocess
-    mask_clean = postprocess_mask(mask_raw, min_area_pixels=64, open_radius=2)
 
-    # polygonize and filter by area
-    gdf, n = raster_mask_to_polygons(mask_clean, prof0['transform'], prof0['crs'], min_area_ha=min_area_ha)
-
-    # save preview images (small) for slider
-    preview_t0 = PREVIEWS / f"{task_id}_t0.png"
-    preview_t1 = PREVIEWS / f"{task_id}_t1.png"
-    try:
-        save_preview_png(tif_t0, str(preview_t0), scale=0.25)
-        save_preview_png(tif_t1, str(preview_t1), scale=0.25)
-    except Exception:
-        # non critical if preview fails
-        pass
-
-    incident_geojson_path = INCIDENTS / f"{task_id}_incidents.geojson"
-    if n > 0:
-        props = {"task_id": task_id, "created_at": time.time(), "threshold": float(used_threshold)}
-        save_geojson(gdf, str(incident_geojson_path), props=props)
-    else:
-        # create empty geojson
-        empty = {"type":"FeatureCollection","features":[]}
-        with open(incident_geojson_path, 'w') as f:
-            import json
-            json.dump(empty, f)
-
-    INCIDENT_INDEX[task_id] = {
-        "status": "done",
-        "task_id": task_id,
-        "n_incidents": n,
-        "geojson": str(incident_geojson_path),
-        "preview_t0": str(preview_t0) if preview_t0.exists() else None,
-        "preview_t1": str(preview_t1) if preview_t1.exists() else None,
-        "runtime_s": time.time() - start
-    }
-
-@app.post("/infer")
-async def infer_background(background: BackgroundTasks, 
-                           t0: UploadFile = File(...), 
-                           t1: UploadFile = File(...),
-                           threshold: float = 0.2,
-                           min_area_ha: float = 0.01):
+@app.post("/api/analyze")
+async def analyze_area(req: AnalyzeRequestCoords, background: BackgroundTasks):
     """
-    Upload two GeoTIFF files (t0 before, t1 after). Returns a task_id. Processing runs in background.
-    Query /task/{task_id} for result.
+    Real satellite analysis endpoint.
+    Accepts bbox + dates, fetches Sentinel-2 imagery from Planetary Computer,
+    runs NDVI-diff pipeline, and returns results via polling.
     """
-    # save uploaded files
     uid = uuid.uuid4().hex
-    t0_path = INPUTS / f"{uid}_t0.tif"
-    t1_path = INPUTS / f"{uid}_t1.tif"
-    with open(t0_path, "wb") as f:
-        f.write(await t0.read())
-    with open(t1_path, "wb") as f:
-        f.write(await t1.read())
-    INCIDENT_INDEX[uid] = {"status":"queued", "task_id": uid}
-    # add background task
-    background.add_task(run_ndvi_workflow, uid, str(t0_path), str(t1_path), threshold, min_area_ha)
-    return {"task_id": uid, "status": "queued"}
+    
+    if len(req.bbox) != 4:
+        raise HTTPException(status_code=400, detail="bbox must be [west, south, east, north]")
+    
+    w, s, e, n = req.bbox
+    if not (-180 <= w <= 180 and -180 <= e <= 180):
+        raise HTTPException(status_code=400, detail=f"Longitude values must be between -180 and 180. Got west={w}, east={e}")
+    if not (-90 <= s <= 90 and -90 <= n <= 90):
+        raise HTTPException(status_code=400, detail=f"Latitude values must be between -90 and 90. Got south={s}, north={n}")
+    if w >= e or s >= n:
+        raise HTTPException(status_code=400, detail=f"Invalid bbox: west must be < east and south must be < north. Got [{w}, {s}, {e}, {n}]")
+    
+    INCIDENT_INDEX[uid] = {
+        "status": "queued",
+        "task_id": uid,
+        "bbox": req.bbox,
+        "date_t0": req.date_t0,
+        "date_t1": req.date_t1,
+        "stage": "Queued for processing"
+    }
+    
+    background.add_task(
+        run_satellite_pipeline, uid, req.bbox, req.date_t0, req.date_t1, req.threshold
+    )
+    
+    logger.info(f"Task {uid} queued: bbox={req.bbox}, dates={req.date_t0}/{req.date_t1}")
+    return {"task_id": uid, "status": "queued", "message": "Satellite analysis started."}
 
 @app.get("/task/{task_id}")
 async def get_task(task_id: str):

@@ -45,13 +45,14 @@ If you encountered this error while trying to run the app, it is because `uvicor
 
 ## API Endpoints
 
-- **`POST /infer`**: 
-  - Submits a background task to process two uploaded GeoTIFF files (`t0` and `t1`).
-  - **Parameters**: `threshold` (float, default `0.2`), `min_area_ha` (float, default `0.01`).
+- **`POST /api/analyze`**: 
+  - Submits a spatial bounding box analysis request to dynamically locate deforestation zones.
+  - **Body Format (JSON)**: `{"bbox": [W, S, E, N], "date_t0": "YYYY-MM-DD", "date_t1": "YYYY-MM-DD", "threshold": 0.2}`
   - **Returns**: A JSON response with a `task_id` that you can use to poll the status.
+  - *(Note: Legacy `POST /infer` endpoint is deprecated to fulfill strict constraints blocking manual GeoTIFF uploads.)*
 - **`GET /task/{task_id}`**: 
-  - Returns the JSON status of the task (`queued`, `done`, or `error`), along with elapsed runtime and the number of incidents detected.
+  - Returns the JSON status of the task (`queued`, `processing`, `done`, or `error`), along with elapsed runtime and the number of incidents detected.
 - **`GET /incidents/{task_id}`**: 
-  - Downloads the generated `.geojson` file containing the polygons of detected deforestation for the given task.
+  - Downloads the generated `.geojson` file containing the physical anomaly polygons of detected deforestation for the exact map boundaries requested.
 - **`GET /preview/{task_id}/{which}`**: 
-  - Retrieves a scaled RGB base-64/PNG preview of the uploaded TIFF. `which` should be either `t0` or `t1`.
+  - Retrieves a scaled RGB base-64/PNG preview of the simulated TIFF arrays. `which` should be either `t0` or `t1`.

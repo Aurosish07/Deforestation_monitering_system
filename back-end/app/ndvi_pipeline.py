@@ -23,9 +23,51 @@ def compute_ndvi_stack(tif_path, red_idx=4, nir_idx=8):
     """
     with rasterio.open(tif_path) as src:
         # adjust band indexes if your TIFF uses different ordering
+        count = src.count
+        profile = src.profile
+        
+        if count == 1:
+            # Assume it's a precomputed NDVI single-band image
+            ndvi = src.read(1).astype('float32')
+            return ndvi, profile
+            
+        if red_idx > count or nir_idx > count:
+            if count == 3:
+                # Most likely an RGB or pre-rendered NDVI image
+                # We will fall back to reading the first band
+                ndvi = src.read(1).astype('float32')
+                return ndvi, profile
+            elif count >= 4:
+                # Default to NAIP/Planet scope standard (RGBN)
+                red_idx, nir_idx = 3, 4
+            else:
+                raise ValueError(f"Image has {count} bands. Need at least 4 bands for Red/NIR, or 1 band for precomputed NDVI.")
+                
         red = src.read(red_idx).astype('float32')
         nir = src.read(nir_idx).astype('float32')
+        
+    ndvi = compute_ndvi_from_bands(nir, red)
+    return ndvi, profile
+
+def compute_ndvi_from_separate_bands(red_path: str, nir_path: str):
+    """
+    Compute NDVI from two separate GeoTIFF files (Red and NIR bands).
+    Used when bands are downloaded individually from Planetary Computer COGs.
+    
+    Args:
+        red_path: Path to Red band GeoTIFF (e.g., B04)
+        nir_path: Path to NIR band GeoTIFF (e.g., B08)
+        
+    Returns:
+        Tuple of (ndvi_array, raster_profile)
+    """
+    with rasterio.open(red_path) as src:
+        red = src.read(1).astype('float32')
         profile = src.profile
+    
+    with rasterio.open(nir_path) as src:
+        nir = src.read(1).astype('float32')
+    
     ndvi = compute_ndvi_from_bands(nir, red)
     return ndvi, profile
 
