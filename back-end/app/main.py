@@ -234,6 +234,12 @@ async def analyze_area(req: AnalyzeRequestCoords, background: BackgroundTasks):
         )
 
     w, s, e, n = req.bbox
+    
+    # Auto-correct if user drew box from right-to-left or top-to-bottom
+    w, e = min(w, e), max(w, e)
+    s, n = min(s, n), max(s, n)
+    req.bbox = [w, s, e, n]
+    
     if not (-180 <= w <= 180 and -180 <= e <= 180):
         raise HTTPException(
             status_code=400,
@@ -247,7 +253,7 @@ async def analyze_area(req: AnalyzeRequestCoords, background: BackgroundTasks):
     if w >= e or s >= n:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid bbox: west must be < east and south must be < north. Got [{w}, {s}, {e}, {n}]",
+            detail=f"Invalid bbox calculation. Got [{w}, {s}, {e}, {n}]",
         )
 
     INCIDENT_INDEX[uid] = {
